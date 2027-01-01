@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Lertaro.Core;
 using Lertaro.PluginSdk.Abstractions.Plugins;
 using Lertaro.PluginSdk.Services;
@@ -18,6 +19,7 @@ public sealed class EverythingPluginTests
     {
         PluginSettingsService.GetSettingFunc = null;
         PluginSettingsService.IsComponentEnabledFunc = null;
+        SearchQueryService.StripQueryTokensFunc = null;
         ExclusionRuleSet.InvalidateCache();
     }
 
@@ -61,6 +63,37 @@ public sealed class EverythingPluginTests
     }
 
     [TestMethod]
+    public void QuickSearch_OnlyReservesCurrentEnabledCommands()
+    {
+        var plugin = new EverythingPlugin();
+        object saved = JsonSerializer.SerializeToElement(new[] { new { Keyword = "run" } });
+        PluginSettingsService.GetSettingFunc = (_, key, fallback) => key switch
+        {
+            "EnableSearch" => true,
+            "Commands" => saved,
+            _ => fallback
+        };
+        var forwarded = new List<string>();
+        SearchQueryService.StripQueryTokensFunc = query => { forwarded.Add(query); return ""; };
+
+        Assert.IsEmpty(plugin.GetInstantResults("RUN arg"));
+        Assert.IsEmpty(plugin.GetInstantResults("run"));
+        PluginSettingsService.IsComponentEnabledFunc = (_, _, _) => false;
+        Assert.IsEmpty(plugin.GetInstantResults("run bypass"));
+        PluginSettingsService.IsComponentEnabledFunc = null;
+        saved = JsonSerializer.SerializeToElement(new[] { new { Keyword = "run", Enabled = false } });
+        Assert.IsEmpty(plugin.GetInstantResults("run disabled"));
+        saved = JsonSerializer.SerializeToElement("invalid");
+        Assert.IsEmpty(plugin.GetInstantResults("run invalid"));
+        var mutable = new List<object> { new { Keyword = "run" } };
+        saved = mutable;
+        Assert.IsEmpty(plugin.GetInstantResults("run enabled"));
+        mutable.Clear();
+        Assert.IsEmpty(plugin.GetInstantResults("run removed"));
+        CollectionAssert.AreEqual(new[] { "run bypass", "run disabled", "run invalid", "run removed" }, forwarded);
+    }
+
+    [TestMethod]
     [DataRow("abc", true)]
     [DataRow("ab", false)]
     [DataRow("123456789012345678901234567890123", false)]
@@ -92,6 +125,54 @@ public sealed class EverythingPluginTests
         var rows = new[] { FileHit("skip.txt"), FileHit("low.txt"), FileHit("item.txt"), FileHit("pinned.txt") };
         var result = EverythingPlugin.Order(rows, "txt", 2, WithRules(), quick: false, plain: true);
         CollectionAssert.AreEqual(new[] { "pinned.txt", "item.txt" }, result.Select(r => r.Title).ToArray());
+    }
+
+    [TestMethod]
+    public void Order_FullStopsAtEnoughNormalHitsAndBackfillsLowInOrder()
+    {
+        var options = new SearchOptions
+        {
+            Rules = ExclusionRuleSet.From(new UserSettings
+            {
+                IndexRules =
+                [
+                    new() { Pattern = "low*", Effect = IndexRuleEffect.Low },
+                    new() { Pattern = "skip*", Effect = IndexRuleEffect.Exclude }
+                ]
+            })
+        };
+        var rows = new[] { "low1", "skip1", "normal1", "low2", "normal2", "low3" }.Select(FileHit).ToArray();
+        var read = 0;
+        IEnumerable<InstantResultItem> Counted()
+        {
+            foreach (var row in rows)
+            {
+                read++;
+                yield return row;
+            }
+        }
+
+        var first = EverythingPlugin.Order(Counted(), "ext:txt", 2, options, quick: false, plain: false);
+        CollectionAssert.AreEqual(new[] { rows[2], rows[4] }, first);
+        Assert.AreEqual(5, read);
+        var more = EverythingPlugin.Order(rows, "x", 4, options, quick: false, plain: true);
+        CollectionAssert.AreEqual(new[] { rows[2], rows[4], rows[0], rows[3] }, more);
+        read = 0;
+        var unranked = EverythingPlugin.Order(Counted(), "x", 2, options with { Prioritize = false }, false, true);
+        CollectionAssert.AreEqual(new[] { rows[0], rows[2] }, unranked);
+        Assert.AreEqual(3, read);
+    }
+
+    [TestMethod]
+    public void Order_FuzzyFullStillPromotesShorterLateNames()
+    {
+        var rows = new[] { FileHit("longname"), FileHit("log") };
+        foreach (var prioritize in new[] { true, false })
+        {
+            var result = EverythingPlugin.Order(rows, "log", 1, new() { Prioritize = prioritize },
+                quick: false, plain: true, fuzzy: true);
+            Assert.AreSame(rows[1], Assert.ContainsSingle(result));
+        }
     }
 
     [TestMethod]

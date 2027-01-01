@@ -1,4 +1,6 @@
 using System.IO;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
 using Lertaro.Core;
 using Lertaro.PluginSdk.Abstractions;
 using Lertaro.PluginSdk.Abstractions.Plugins;
@@ -88,8 +90,29 @@ public sealed class EverythingPlugin : IPlugin, IInstantResultProvider, IFullSea
         SearchOptions options, bool quick, bool plain, bool fuzzy = false)
     {
         var allowed = hits.Where(row => options.Allows(row.ActionArgument, row.ResultKind == "Directory"));
-        if (!plain && term.Contains("sort:", StringComparison.OrdinalIgnoreCase))
+        if (limit <= 0) return [];
+        if ((!plain && term.Contains("sort:", StringComparison.OrdinalIgnoreCase)) ||
+            (!quick && !fuzzy && !options.Prioritize))
             return allowed.Take(limit).ToList();
+
+        // Ordinary Full Search only breaks ties by SDK order. Without High rules,
+        // later rows cannot displace a full page of Normal hits. Keep Low as backfill.
+        if (!quick && !fuzzy && !options.Rules.HasHighPriorityRules)
+        {
+            List<InstantResultItem> normal = [], low = [];
+            foreach (var row in allowed)
+            {
+                if (options.Rules.GetPriorityVerdict(row.ActionArgument, row.ResultKind == "Directory").Effect == IndexRuleEffect.Low)
+                {
+                    if (low.Count < limit) low.Add(row);
+                    continue;
+                }
+                normal.Add(row);
+                if (normal.Count == limit) return normal;
+            }
+            normal.AddRange(low.Take(limit - normal.Count));
+            return normal;
+        }
 
         // Apply exclusions before limiting. Explicit pins lead. A precise Quick
         // Search name beats incidental matches. Preserve SDK order within ties.
@@ -129,12 +152,33 @@ public sealed class EverythingPlugin : IPlugin, IInstantResultProvider, IFullSea
         public bool Enabled { get; init; } = true;
     }
 
-    private static bool IsCustomCommand(string query)
+    // Only the host's immutable, boxed JSON is safe to reuse. Replacing the
+    // setting changes the key and lets the old snapshot be collected.
+    private readonly ConditionalWeakTable<object, Command[]> _parsed = new();
+
+    private bool IsCustomCommand(string query)
     {
         if (!PluginSettingsService.IsComponentEnabled(Commands + ".dll", "InstantProvider", "CustomCommandsInstantProvider"))
             return false;
 
-        var commands = PluginSettingsService.GetSetting<Command[]>(Commands, "Commands", []);
-        return commands?.Any(c => c is { Enabled: true } && TriggerWord.TryMatch(query, c.Keyword, out _)) == true;
+        var raw = PluginSettingsService.GetSetting<object?>(Commands, "Commands", null);
+        if (raw == null) return false;
+        Command[] commands;
+        try
+        {
+            commands = raw is JsonElement
+                ? _parsed.GetValue(raw, static key => ((JsonElement)key).Deserialize<Command[]>() ?? [])
+                : JsonSerializer.SerializeToElement(raw).Deserialize<Command[]>() ?? [];
+        }
+        catch
+        {
+            // Malformed settings do not reserve keywords.
+            return false;
+        }
+
+        foreach (var command in commands)
+            if (command is { Enabled: true } && TriggerWord.TryMatch(query, command.Keyword, out _))
+                return true;
+        return false;
     }
 }

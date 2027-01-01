@@ -10,12 +10,50 @@ namespace Lertaro.Plugins.CustomCommands.Tests;
 [DoNotParallelize]
 public sealed class CustomCommandsInstantProviderTests
 {
+    [TestInitialize]
+    public void Initialize() => ResetSettingsFunc();
+
     [TestCleanup]
     public void ResetSettingsFunc() => PluginSettingsService.GetSettingFunc = null;
 
     private static void ConfigureCommands(List<CustomCommandsInstantProvider.CommandItem> commands) =>
         PluginSettingsService.GetSettingFunc = (pluginId, key, defaultValue) =>
             pluginId == "Lertaro.Plugins.CustomCommands" && key == "Commands" ? commands : defaultValue;
+
+    [TestMethod]
+    public void SavedCommands_RefreshKeywordsAndActionsWithoutChangingProvider()
+    {
+        var provider = new CustomCommandsInstantProvider();
+        object saved = JsonSerializer.SerializeToElement(new[] { new { Keyword = "build", Path = "one.exe" } });
+        PluginSettingsService.GetSettingFunc = (_, _, _) => saved;
+        CollectionAssert.AreEqual(new[] { "build" }, provider.QueryTriggerKeywords.ToArray());
+        Assert.AreEqual("one.exe", Assert.ContainsSingle(provider.GetInstantResults("build")).ActionArgument);
+
+        saved = JsonSerializer.SerializeToElement(new[]
+        {
+            new { Keyword = "build", Path = "one.exe", Enabled = false },
+            new { Keyword = "run", Path = "two.exe", Enabled = true }
+        });
+        Assert.IsEmpty(provider.GetInstantResults("build"));
+        CollectionAssert.AreEqual(new[] { "run" }, provider.QueryTriggerKeywords.ToArray());
+        Assert.AreEqual("two.exe", Assert.ContainsSingle(provider.GetInstantResults("run")).ActionArgument);
+
+        saved = JsonSerializer.SerializeToElement("invalid");
+        Assert.IsEmpty(provider.QueryTriggerKeywords);
+        Assert.IsEmpty(provider.GetInstantResults("run"));
+    }
+
+    [TestMethod]
+    public void MutableCommands_ReflectInPlaceEdits()
+    {
+        var provider = new CustomCommandsInstantProvider();
+        var command = new CustomCommandsInstantProvider.CommandItem { Keyword = "build", Path = "tool.exe" };
+        ConfigureCommands([command]);
+        Assert.ContainsSingle(provider.GetInstantResults("build"));
+        command.Enabled = false;
+        Assert.IsEmpty(provider.GetInstantResults("build"));
+        Assert.IsEmpty(provider.QueryTriggerKeywords);
+    }
 
     [TestMethod]
     public void GetInstantResults_CurrentDirectory_IsCapturedInsteadOfFixedDirectory()

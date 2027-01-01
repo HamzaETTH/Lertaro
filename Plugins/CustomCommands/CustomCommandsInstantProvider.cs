@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+using System.Text.Json;
 using Lertaro.PluginSdk.Abstractions.Plugins;
 using Lertaro.PluginSdk.Services;
 
@@ -37,22 +39,28 @@ public class CustomCommandsInstantProvider : IInstantResultProvider
         public string SubMenu { get; set; } = string.Empty;
     }
 
+    // The host reuses the same boxed JsonElement until settings change. Share the
+    // parsed list between trigger discovery and matching, never cache mutable input.
+    private readonly ConditionalWeakTable<object, List<CommandItem>> _parsed = new();
+
     private List<CommandItem> LoadCommands()
     {
+        var raw = PluginSettingsService.GetSetting<object?>("Lertaro.Plugins.CustomCommands", "Commands", null);
         try
         {
-            var cmds = PluginSettingsService.GetSetting<List<CommandItem>>("Lertaro.Plugins.CustomCommands", "Commands", null!);
-            if (cmds != null)
+            return raw switch
             {
-                return cmds;
-            }
+                null => [],
+                List<CommandItem> commands => commands,
+                JsonElement => _parsed.GetValue(raw, static key => ((JsonElement)key).Deserialize<List<CommandItem>>() ?? []),
+                _ => JsonSerializer.SerializeToElement(raw).Deserialize<List<CommandItem>>() ?? []
+            };
         }
         catch
         {
-            // Fallback
+            // Malformed settings leave the provider inactive.
+            return [];
         }
-
-        return new List<CommandItem>();
     }
 
     public IEnumerable<InstantResultItem> GetInstantResults(string query) => GetInstantResults(query, null);
@@ -65,9 +73,6 @@ public class CustomCommandsInstantProvider : IInstantResultProvider
         }
 
         var cmds = LoadCommands();
-        if (cmds == null || cmds.Count == 0)
-            yield break;
-
         foreach (var cmd in cmds)
         {
             // The keyword has to be the whole first token, matched the same way the host matches it before
@@ -95,7 +100,7 @@ public class CustomCommandsInstantProvider : IInstantResultProvider
                     RunSilently = cmd.RunSilently,
                     RunAsAdmin = cmd.RunAsAdmin
                 };
-                finalArg = "cc_exec:" + System.Text.Json.JsonSerializer.Serialize(payload);
+                finalArg = "cc_exec:" + JsonSerializer.Serialize(payload);
             }
             else
             {
